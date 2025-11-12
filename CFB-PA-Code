@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""
+CFB Matchup Predictor with FOUR components:
+  - Unit (positional units)
+  - Pred (z-scored predictive stats)
+  - Power (ratings like FPI/SP+/etc)
+  - Comp (your new blended Off/Def/ST metric)
+
+CSV required columns (exact):
+  Team, FPI, SP+, QB, RB, WR, OL, DL, LB, DB, ST, HFA, Power Poll, Plus/Minus,
+  Offensive Rush, Offensive Pass, Offensive Points,
+  Defensive Rush, Defensive Pass, Defensive Points,
+  YPG Diff, PPG Diff,
+  Blended Off, Blended Def, Blended ST
+"""
+
+from __future__ import annotations
+import math
+from difflib import get_close_matches
+from typing import Optional, Tuple, Dict
+from copy import deepcopy
+from contextlib import contextmanager
+import numpy as np
+import pandas as pd
+import os
+
+CSV_PATH = "TotalUnitData.csv"
+
+# ========= Global scaling / prob =========
+POINTS_PER_DELTA = 10.0
+LOGIT_BETA       = 0.108     # p_home = 1/(1+exp(beta*vegas)); beta s.t. -3 ~ 58%
+HFA_SCALER       = 0.0       # multiplicative percentage bump to all components if non-neutral
+
+# ========= Close-game shrink (bounded) =========
+P_THRESH     = 8.0
+BIG_MISMATCH = 18.0
+TAU_MIN      = 0.60
+
+# ========= Top- and sub-weights =========
+# Top weights now include the new "comp" channel
+TOP_WEIGHTS = {"unit": 0.1, "pred": 0.40, "power": 0.60, "comp": 0.80}
+
+UNIT_WEIGHTS = {
+    "pass_off_vs_def_home": 0.22,
+    "run_off_vs_def_home":  0.22,
+    "pass_def_vs_off_home": 0.22,
+    "run_def_vs_off_home":  0.22,
+    "st_diff":              0.12,
+}
+
+PRED_WEIGHTS = {
+    "pass_prod":   0.15,
+    "rush_prod":   0.15,
+    "points_prod": 0.28,
+    "ypg_diff":    0.14,
+    "ppg_diff":    0.28,
+}
+
+POWER_WEIGHTS = {
+    "fpi_diff":       0.35,
+    "sp_diff":        0.25,
+    "plusminus_diff": 0.0,
+    "powerpoll_diff": 0.0,
+    "power_diff":     0.00,
+}
+
+# New weights for the Blended component (use 0..1 scale internally)
+# off = (Blended Off_home - Blended Def_away)/100
+# def = (Blended Def_home - Blended Off_away)/100
+# st  = (Blended ST_home  - Blended ST_away)/100
+COMP_WEIGHTS = {
+    "comp_off": 0.45,
+    "comp_def": 0.45,
+    "comp_st":  0.10,
+}
+
+# ========= Calibration (learn component coefficients) =========
+CALIBRATE   = True
+COEF_UNIT   = 1.0
+COEF_PRED   = 1.0
+COEF_POWER  = 1.0
+COEF_COMP   = 1.0
+COEF_BIAS   = 0.0
+
+# ===== RAW->Vegas mappings (optional) =====
+USE_QUAD_CAL = False
+Q_A0 = 0.0
+Q_A1 = 1.0
+Q_A2 = 0.0
+
+USE_PW_CAL = True
+PW_K1 = 7.0
+PW_K2 = 14.0
+PW_A0 = 0.0
+PW_A1 = 1.0
+PW_B1 = 0.0
+PW_B2 = 0.0
+
+OFFICIAL_SPREAD_MODE = "blended"
+
+# Anchor games for fits
+CAL_GAMES = [
+    ("Tennessee", "Oklahoma", -2.5),
+    ("USC", "Nebraska", -4.5),
+    ("San Diego State", "Wyoming", -10.5),
+    ("Kansas", "Oklahoma State", -24.5),
+    ("Pittsburgh", "Stanford", -13.5),
+    ("Minnesota", "Michigan State", -3.5),
+    ("Ohio State", "Penn State", -18.5),
+    ("Texas", "Vanderbilt", -2.5),
+    ("Jacksonville State", "Middle Tennessee ", -5.5),
+    ("North Texas", "Charlotte", -26.5),
+    ("Texas Tech", "Oklahoma State", -36.5),
+    ("Alabama", "South Carolina", -11.5),
+    ("Navy", "Florida Atlantic", -14.5),
+    ("Rutgers", "Purdue", -2.5),
+    ("Kennesaw State", "UTEP", -10.5),
+
+  #  ("Oklahoma", "Kent State", -45.5),
+   # ("Kansas", "Fresno State", -13.5),
+  #  ("Texas", "San Jose State", -36.5),
+  #  ("Minnesota", "Buffalo", -16.5),
+   # ("Auburn", "Baylor", -2.5),
+    #("Tennessee", "Syracuse", -14),
+    #("Nebraska", "Cincinnati", -6.5),
+    #("Wyoming", "Akron", -7.5),
+    #("Indiana", "Iowa", -7.5),
+    #("UNLV", "Miami (OH)", -9.5),
+    #("South Carolina", "Virginia Tech", -7.5),
+    #("Washington", "Colorado State", -21.5),
+    #("Ole Miss", "Kentucky", -8.5),
+    #("Michigan State", "Boston College", -4.5),
+    #("Texas Tech", "Kent State", -48.5),
+    #("Georgia", "Alabama", -2.5),
+    #("Appalachian State", "Southern Miss", -1.5),
+    #("Ohio State", "Ohio", -31.5),
+    #("Pittsburgh", "Central Michigan", -21.5),
+    #("Notre Dame", "Purdue", -24.5)
+]
+
+# ========= Load data =========
+def load_df(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path, encoding="utf-8-sig").copy()
+    required = [
+        "Team","FPI","SP+","QB","RB","WR","OL","DL","LB","DB","ST","HFA",
+        "Power Poll","Plus/Minus",
+        "Offensive Rush","Offensive Pass","Offensive Points",
+        "Defensive Rush","Defensive Pass","Defensive Points",
+        "YPG Diff","PPG Diff",
+        "Blended Off", "Blended Def", "Blended ST", # Add new blended columns
+    ]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing columns in CSV: {missing}")
+    df.set_index("Team", inplace=True)
+    return df
+
+# Check if CSV_PATH exists before loading data
+if not os.path.exists(CSV_PATH):
+    # If not in the current directory, check /content/
+    content_csv_path = "/content/" + CSV_PATH
+    if os.path.exists(content_csv_path):
+        CSV_PATH = content_csv_path
+    else:
+        print(f"Error: {CSV_PATH} not found. Please upload the 'TotalUnitData.csv' file.")
+        # Optionally list files in /content/ for user debugging
+        # print("Files in /content/:")
+        # for item in os.listdir("/content/"):
+        #     print(item)
+        raise FileNotFoundError(f"[Errno 2] No such file or directory: '{CSV_PATH}'")
+
+
+DATA = load_df(CSV_PATH)
+
+# ===== Z-score some predictive inputs (kept) =====
+def _zcol(df, col):
+    if col not in df.columns:
+        return
+    mu = float(df[col].mean())
+    sd = float(df[col].std(ddof=0))
+    df[col + "_z"] = (df[col] - mu) / (sd if sd > 1e-9 else 1.0)
+
+for col in [
+    "Offensive Pass","Defensive Pass",
+    "Offensive Rush","Defensive Rush",
+    "Offensive Points","Defensive Points",
+    "YPG Diff","PPG Diff",
+    "FPI","SP+","Plus/Minus","Power Poll",
+    "Blended Off", "Blended Def", "Blended ST", # Add new blended columns for z-scoring
+]:
+    _zcol(DATA, col)
+
+# ========= Helpers =========
+def american_moneyline(p: float) -> int:
+    p = max(1e-6, min(1 - 1e-6, p))
+    ml = -int(round(100 * p / (1 - p))) if p >= 0.5 else int(round(100 * (1 - p) / p))
+    return int(5 * round(ml / 5))
+
+def prob_from_vegas_spread(vegas_spread: float) -> float:
+    return 1.0 / (1.0 + math.exp(LOGIT_BETA * vegas_spread))
+
+def soft_lookup(name: str) -> Optional[str]:
+    key = name.strip()
+    if key in DATA.index:
+        return key
+    cand = get_close_matches(key, list(DATA.index), n=1, cutoff=0.6)
+    return cand[0] if cand else None
+
+def rank_to_score(v) -> float:
+    try:
+        r = int(v)
+    except Exception:
+        r = 100
+    r = max(1, min(100, r))
+    return (100 - r) / 100.0
+
+# ========= Equation builders (HOME perspective) =========
+def unit_equation_delta(home: str, away: str) -> Tuple[float, dict]:
+    h, a = DATA.loc[home], DATA.loc[away]
+    h_qb, h_rb, h_wr, h_ol = map(rank_to_score, [h["QB"], h["RB"], h["WR"], h["OL"]])
+    h_dl, h_lb, h_db, h_st = map(rank_to_score, [h["DL"], h["LB"], h["DB"], h["ST"]])
+    a_qb, a_rb, a_wr, a_ol = map(rank_to_score, [a["QB"], a["RB"], a["WR"], a["OL"]])
+    a_dl, a_lb, a_db, a_st = map(rank_to_score, [a["DL"], a["LB"], a["DB"], a["ST"]])
+
+    feats = {
+        "pass_off_vs_def_home": (h_qb + h_wr + h_ol) - (a_dl + a_lb + a_db),
+        "run_off_vs_def_home":  (h_rb + h_ol)        - (a_dl + a_lb),
+        "pass_def_vs_off_home": (h_dl + h_lb + h_db) - (a_qb + a_wr + a_ol),
+        "run_def_vs_off_home":  (h_dl + h_lb)        - (a_rb + a_ol),
+        "st_diff":              (h_st - a_st),
+    }
+    contrib = {k: UNIT_WEIGHTS[k] * v for k, v in feats.items()}
+    delta = sum(contrib.values())
+    return delta, {**feats, **{f"w_{k}": UNIT_WEIGHTS[k] for k in feats}}
+
+def pred_equation_delta(home: str, away: str) -> Tuple[float, dict]:
+    h, a = DATA.loc[home], DATA.loc[away]
+    feats = {
+        "pass_prod":   float(h["Offensive Pass_z"])   - float(a["Defensive Pass_z"]),
+        "rush_prod":   float(h["Offensive Rush_z"])   - float(a["Defensive Rush_z"]),
+        "points_prod": float(h["Offensive Points_z"]) - float(a["Defensive Points_z"]),
+        "ypg_diff":    float(h["YPG Diff_z"]) - float(a["YPG Diff_z"]),
+        "ppg_diff":    float(h["PPG Diff_z"]) - float(a["PPG Diff_z"]),
+    }
+    contrib = {k: PRED_WEIGHTS[k] * v for k, v in feats.items()}
+    delta = sum(contrib.values())
+    return delta, {**feats, **{f"w_{k}": PRED_WEIGHTS[k] for k in feats}}
+
+def power_equation_delta(home: str, away: str) -> Tuple[float, dict]:
+    h, a = DATA.loc[home], DATA.loc[away]
+    feats = {
+        "fpi_diff":       float(h["FPI_z"])        - float(a["FPI_z"]),
+        "sp_diff":        float(h["SP+_z"])        - float(a["SP+_z"]),
+        "plusminus_diff": float(h["Plus/Minus_z"]) - float(a["Plus/Minus_z"]),
+        "powerpoll_diff": float(h["Power Poll_z"]) - float(a["Power Poll_z"]),
+        "power_diff":     0.0,
+    }
+    contrib = {k: POWER_WEIGHTS[k] * v for k, v in feats.items()}
+    delta = sum(contrib.values())
+    return delta, {**feats, **{f"w_{k}": POWER_WEIGHTS[k] for k in feats}}
+
+def comp_equation_delta(home: str, away: str) -> Tuple[float, dict]:
+    """
+    Blended Off/Def/ST are on 0..100 scale. Work in 0..1 internally.
+    """
+    h, a = DATA.loc[home], DATA.loc[away]
+    # 0..1 differences for each matchup facet
+    comp_off = (float(h["Blended Off"]) - float(a["Blended Def"])) / 100.0
+    comp_def = (float(h["Blended Def"]) - float(a["Blended Off"])) / 100.0
+    comp_st  = (float(h["Blended ST"])  - float(a["Blended ST"]))  / 100.0
+
+    feats = {"comp_off": comp_off, "comp_def": comp_def, "comp_st": comp_st}
+    contrib = {k: COMP_WEIGHTS[k] * v for k, v in feats.items()}
+    delta = sum(contrib.values())  # positive favors HOME
+    return delta, {**feats, **{f"w_{k}": COMP_WEIGHTS[k] for k in feats}}
+
+def delta_to_spread_points(delta: float) -> float:
+    return delta * POINTS_PER_DELTA
+
+# ========= Component spreads (for shrink/HFA & calibration) =========
+def component_spreads_pre_hfa(home: str, away: str):
+    """
+    Return per-component +home spreads AFTER shrink, BEFORE HFA:
+      (s_unit, s_pred, s_power, s_comp, tau, abs_power_gap, combined_pre)
+    """
+    u_delta, _  = unit_equation_delta(home, away)
+    p_delta, _  = pred_equation_delta(home, away)
+    r_delta, _  = power_equation_delta(home, away)
+    c_delta, _  = comp_equation_delta(home, away)
+
+    s_unit  = delta_to_spread_points(u_delta)
+    s_pred  = delta_to_spread_points(p_delta)
+    s_power = delta_to_spread_points(r_delta)
+    s_comp  = delta_to_spread_points(c_delta)
+
+    combined_pre = (TOP_WEIGHTS["unit"]  * s_unit +
+                    TOP_WEIGHTS["pred"]  * s_pred +
+                    TOP_WEIGHTS["power"] * s_power +
+                    TOP_WEIGHTS["comp"]  * s_comp)
+    abs_combined_pre = abs(combined_pre)
+    abs_power_gap    = abs(s_power)  # keep shrink keyed to power gap
+
+    if abs_combined_pre >= BIG_MISMATCH:
+        tau = 1.0
+    else:
+        ramp = min(1.0, abs_power_gap / P_THRESH)
+        tau  = TAU_MIN + (1.0 - TAU_MIN) * ramp
+
+    return s_unit*tau, s_pred*tau, s_power*tau, s_comp*tau, tau, abs_power_gap, combined_pre
+
+# ========= RAW->Vegas fits (optional) =========
+def fit_quadratic_raw_to_vegas():
+    global Q_A0, Q_A1, Q_A2
+    raw_list, tgt_list = [], []
+    for home, away, vegas in CAL_GAMES:
+        u, pr, pw, cp, *_ = component_spreads_pre_hfa(home, away)
+        hfa = 0.0
+        u *= 1+hfa; pr *= 1+hfa; pw *= 1+hfa; cp *= 1+hfa
+        x = - (TOP_WEIGHTS["unit"]*u + TOP_WEIGHTS["pred"]*pr + TOP_WEIGHTS["power"]*pw + TOP_WEIGHTS["comp"]*cp)
+        raw_list.append(x); tgt_list.append(vegas)
+    x = np.array(raw_list, float); y = np.array(tgt_list, float)
+    X = np.column_stack([np.ones_like(x), x, x*np.abs(x)])
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    Q_A0, Q_A1, Q_A2 = map(float, beta)
+
+def _tail_feats(x: np.ndarray, k1: float, k2: float):
+    s = np.sign(x); ax = np.abs(x)
+    t1 = s * np.maximum(ax - k1, 0.0)
+    t2 = s * np.maximum(ax - k2, 0.0)
+    return t1, t2
+
+def fit_piecewise_raw_to_vegas():
+    global PW_A0, PW_A1, PW_B1, PW_B2
+    raw_list, tgt_list = [], []
+    for home, away, vegas in CAL_GAMES:
+        u, pr, pw, cp, *_ = component_spreads_pre_hfa(home, away)
+        hfa = 0.0
+        u *= 1+hfa; pr *= 1+hfa; pw *= 1+hfa; cp *= 1+hfa
+        x = - (TOP_WEIGHTS["unit"]*u + TOP_WEIGHTS["pred"]*pr + TOP_WEIGHTS["power"]*pw + TOP_WEIGHTS["comp"]*cp)
+        raw_list.append(x); tgt_list.append(vegas)
+    x = np.array(raw_list, float); y = np.array(tgt_list, float)
+    t1, t2 = _tail_feats(x, PW_K1, PW_K2)
+    X = np.column_stack([np.ones_like(x), x, t1, t2])
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    a0, a1, b1, b2 = map(float, beta)
+    # clamp tails non-negative; refit if needed
+    changed = False
+    if b1 < 0: b1, changed = 0.0, True
+    if b2 < 0: b2, changed = 0.0, True
+    if changed:
+        Xc = np.column_stack([np.ones_like(x), x])
+        a0, a1 = map(float, np.linalg.lstsq(Xc, y, rcond=None)[0])
+    PW_A0, PW_A1, PW_B1, PW_B2 = a0, a1, b1, b2
+
+if USE_QUAD_CAL:
+    fit_quadratic_raw_to_vegas()
+if USE_PW_CAL:
+    fit_piecewise_raw_to_vegas()
+
+# ========= Linear calibration for the FOUR components =========
+def calibrate_components_linear() -> None:
+    global COEF_UNIT, COEF_PRED, COEF_POWER, COEF_COMP, COEF_BIAS
+    if not CALIBRATE:
+        return
+    X_rows, y_rows = [], []
+    raw_spreads = [] # To store raw spreads for error calculation
+
+    for home, away, vegas in CAL_GAMES:
+        u_pre, pr_pre, pw_pre, cp_pre, tau, _, combined_pre_shrink = component_spreads_pre_hfa(home, away) # Added cp_pre
+
+        # Calculate the RAW spread for this game *before* any calibration
+        # This uses the TOP_WEIGHTS and the pre-HFA, post-shrink component spreads
+        raw_spread = -combined_pre_shrink # Raw spread is the negative of the combined pre-HFA spread
+        raw_spreads.append(raw_spread)
+
+        # ignore HFA during calibration to keep coefficients portable
+        hfa_pct = 0.0
+        u_post  = u_pre  * (1.0 + hfa_pct)
+        pr_post = pr_pre * (1.0 + hfa_pct)
+        pw_post = pw_pre * (1.0 + hfa_pct)
+        cp_post = cp_pre * (1.0 + hfa_pct) # Added cp_post
+        X_rows.append([u_post, pr_post, pw_post, cp_post, 1.0]) # Added cp_post to X_rows
+        y_rows.append(vegas)  # target Vegas (neg=home favored)
+
+    X = np.array(X_rows, dtype=float)
+    y = np.array(y_rows, dtype=float)
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    COEF_UNIT, COEF_PRED, COEF_POWER, COEF_COMP, COEF_BIAS = map(float, beta)
+
+    print(f"[Calibration] unit={COEF_UNIT:.3f}, pred={COEF_PRED:.3f}, power={COEF_POWER:+.3f}, comp={COEF_COMP:+.3f}, bias={COEF_BIAS:+.3f}")
+    errs = []
+    calibrated_spreads = [] # To store calibrated spreads for error calculation
+    for i, (home, away, vegas) in enumerate(CAL_GAMES):
+        u_post, pr_post, pw_post, cp_post, _ = X_rows[i] # Get values from X_rows
+        yhat = COEF_UNIT*u_post + COEF_PRED*pr_post + COEF_POWER*pw_post + COEF_COMP*cp_post + COEF_BIAS # Added cp_post in yhat calculation
+        calibrated_spreads.append(yhat)
+        err = yhat - vegas
+        errs.append(err)
+        print(f"  {home} vs {away}: CAL {yhat:+.2f}  (target {vegas:+.2f})  | comps post-HFA: U={u_post:+.2f}, PRED={pr_post:+.2f}, POWER={pw_post:+.2f}, COMP={cp_post:+.2f}") # Added cp_post in diagnostic print
+
+
+    rmse = float(np.sqrt(np.mean(np.square(errs))))
+    print(f"  Linear RMSE over anchors: {rmse:.2f}\n")
+
+    # Calculate and print MAE for raw and calibrated spreads
+    raw_errors = [abs(raw_s - vegas) for raw_s, (_, _, vegas) in zip(raw_spreads, CAL_GAMES)]
+    calibrated_errors = [abs(cal_s - vegas) for cal_s, (_, _, vegas) in zip(calibrated_spreads, CAL_GAMES)]
+
+    mae_raw = np.mean(raw_errors)
+    mae_calibrated = np.mean(calibrated_errors)
+    mae_reduction = mae_raw - mae_calibrated
+
+    print(f"  Mean Absolute Error (RAW): {mae_raw:.2f}")
+    print(f"  Mean Absolute Error (CALIBRATED - Linear): {mae_calibrated:.2f}")
+    print(f"  Average Spread Error Reduction (Linear Calibration): {mae_reduction:.2f}\n")
+
+calibrate_components_linear()
+
+# ========= using_profile (no explicit "comp" in profiles -> default remains) =========
+PROFILES = {
+    "C1": {
+        "top":  {"unit": 0.1, "pred": 0.4, "power": 0.6, "comp": 0.8},  # "comp" remains current default
+        "unit": {"pass_off_vs_def_home": 0.44, "run_off_vs_def_home": 0.44,
+                 "pass_def_vs_off_home": 0.44, "run_def_vs_off_home": 0.44, "st_diff": 0.24},
+        "pred": {"pass_prod": 0.25, "rush_prod": 0.25, "points_prod": 0.25, "ypg_diff": 0.25, "ppg_diff": 0.25},
+        "power": {"fpi_diff": 0.25, "sp_diff": 0.25, "plusminus_diff": 0.05, "powerpoll_diff": 0.05},
+        "comp": {"comp_off": 1.0, "comp_def": 1.0, "comp_st": 0.25}  # "comp" remains current default
+    },
+    "C2": {
+        "top":  {"unit": 0.10, "pred": 0.55, "power": 0.80, "comp": 0.7},
+        "unit": {"pass_off_vs_def_home": 0.22, "run_off_vs_def_home": 0.22,
+                 "pass_def_vs_off_home": 0.22, "run_def_vs_off_home": 0.22, "st_diff": 0.12},
+        "pred": {"pass_prod": 0.15, "rush_prod": 0.15, "points_prod": 0.28, "ypg_diff": 0.14, "ppg_diff": 0.28},
+        "power": {"fpi_diff": 0.4, "sp_diff": 0.3, "plusminus_diff": 0.05, "powerpoll_diff": 0.05},
+        "comp": {"comp_off": 1.0, "comp_def": 1.0, "comp_st": 0.25}
+    },
+    "C3": {
+        "top":  {"unit": 0.10, "pred": 0.45, "power": 0.80, "comp": 0.8},
+        "unit": {"pass_off_vs_def_home": 0.22, "run_off_vs_def_home": 0.22,
+                 "pass_def_vs_off_home": 0.22, "run_def_vs_off_home": 0.22, "st_diff": 0.12},
+        "pred": {"pass_prod": 0.15, "rush_prod": 0.15, "points_prod": 0.28, "ypg_diff": 0.14, "ppg_diff": 0.28},
+        "power": {"fpi_diff": 0.4, "sp_diff": 0.3, "plusminus_diff": 0.0, "powerpoll_diff": 0.0},
+        "comp": {"comp_off": 1.0, "comp_def": 1.0, "comp_st": 0.25}
+    },
+    "C4": {
+        "top":  {"unit": 0.10, "pred": 0.35, "power": 0.70, "comp": 0.8},
+        "unit": {"pass_off_vs_def_home": 0.22, "run_off_vs_def_home": 0.22,
+                 "pass_def_vs_off_home": 0.22, "run_def_vs_off_home": 0.22, "st_diff": 0.12},
+        "pred": {"pass_prod": 0.15, "rush_prod": 0.15, "points_prod": 0.28, "ypg_diff": 0.14, "ppg_diff": 0.28},
+        "power": {"fpi_diff": 0.4, "sp_diff": 0.3, "plusminus_diff": 0.05, "powerpoll_diff": 0.05},
+        "comp": {"comp_off": 1.0, "comp_def": 1.0, "comp_st": 0.25}
+    },
+    "UnitHeavy": {"top": {"unit": 0.20}},
+    "PredHeavy": {"top": {"pred": 0.45}},
+    "PowHeavy":  {"top": {"power": 0.80}},
+    "CompHeavy": {"top": {"comp": 0.80}},
+}
+
+@contextmanager
+def using_profile(name: str):
+    global TOP_WEIGHTS, UNIT_WEIGHTS, PRED_WEIGHTS, POWER_WEIGHTS, COMP_WEIGHTS
+    if name not in PROFILES:
+        raise KeyError(f"Profile '{name}' not found.")
+    top0, unit0, pred0, pow0, comp0 = deepcopy(TOP_WEIGHTS), deepcopy(UNIT_WEIGHTS), deepcopy(PRED_WEIGHTS), deepcopy(POWER_WEIGHTS), deepcopy(COMP_WEIGHTS)
+    try:
+        prof = PROFILES[name]
+        TOP_WEIGHTS.update(prof.get("top", {}))
+        UNIT_WEIGHTS.update(prof.get("unit", {}))
+        PRED_WEIGHTS.update(prof.get("pred", {}))
+        POWER_WEIGHTS.update(prof.get("power", {}))
+        # (Profiles can also override COMP_WEIGHTS if you add a "comp" block.)
+        # Keep RAW->Vegas consistent with current TOP_WEIGHTS
+        if USE_QUAD_CAL: fit_quadratic_raw_to_vegas()
+        if USE_PW_CAL:   fit_piecewise_raw_to_vegas()
+        yield
+    finally:
+        TOP_WEIGHTS, UNIT_WEIGHTS, PRED_WEIGHTS, POWER_WEIGHTS, COMP_WEIGHTS = top0, unit0, pred0, pow0, comp0
+        if USE_QUAD_CAL: fit_quadratic_raw_to_vegas()
+        if USE_PW_CAL:   fit_piecewise_raw_to_vegas()
+
+# ========= Prediction =========
+def prob_from_calibrated_spread(vegas_spread: float) -> tuple[float, float]:
+    p_home = prob_from_vegas_spread(vegas_spread)
+    return p_home, 1.0 - p_home
+
+def predict_game(home: str, away: str, neutral: bool) -> dict:
+    # Pre-HFA per-component (after shrink)
+    u_pre, pr_pre, pw_pre, cp_pre, tau, abs_power_gap, combined_pre = component_spreads_pre_hfa(home, away)
+
+    # HFA as multiplicative % to all components
+    hfa_pct = 0.0 if neutral else (float(DATA.loc[home]["HFA"]) / 100.0) * HFA_SCALER
+    u_post  = u_pre  * (1.0 + hfa_pct)
+    pr_post = pr_pre * (1.0 + hfa_pct)
+    pw_post = pw_pre * (1.0 + hfa_pct)
+    cp_post = cp_pre * (1.0 + hfa_pct)
+
+    # RAW combined (weighted +home, then flip sign to Vegas)
+    combined_post = (TOP_WEIGHTS["unit"] * u_post +
+                     TOP_WEIGHTS["pred"] * pr_post +
+                     TOP_WEIGHTS["power"]* pw_post +
+                     TOP_WEIGHTS["comp"] * cp_post)
+    vegas_spread_raw = -combined_post
+
+    # RAW probabilities & ML
+    p_home_raw = prob_from_vegas_spread(vegas_spread_raw)
+    ml_home_raw = american_moneyline(p_home_raw); ml_away_raw = american_moneyline(1.0 - p_home_raw)
+
+    # Linear calibrated spread (four components + bias)
+    vegas_spread = (COEF_BIAS + COEF_UNIT*u_post + COEF_PRED*pr_post + COEF_POWER*pw_post + COEF_COMP*cp_post)
+    p_home, p_away = prob_from_calibrated_spread(vegas_spread)
+
+    # Optional quadratic
+    if USE_QUAD_CAL:
+        x = vegas_spread_raw
+        vegas_spread_quad = Q_A0 + Q_A1*x + Q_A2*(x*abs(x))
+        p_home_quad = prob_from_vegas_spread(vegas_spread_quad)
+        ml_home_quad = american_moneyline(p_home_quad); ml_away_quad = american_moneyline(1.0 - p_home_quad)
+    else:
+        vegas_spread_quad = p_home_quad = ml_home_quad = ml_away_quad = None
+
+    # Optional piecewise
+    if USE_PW_CAL:
+        x = vegas_spread_raw
+        t1, t2 = _tail_feats(np.array([x]), PW_K1, PW_K2)
+        vegas_spread_pw = PW_A0 + PW_A1*x + PW_B1*t1[0] + PW_B2*t2[0]
+        p_home_pw = prob_from_vegas_spread(vegas_spread_pw)
+        ml_home_pw = american_moneyline(p_home_pw); ml_away_pw = american_moneyline(1.0 - p_home_pw)
+    else:
+        vegas_spread_pw = p_home_pw = ml_home_pw = ml_away_pw = None
+
+    # Blended (linear vs piecewise by RAW magnitude)
+    abs_raw = abs(vegas_spread_raw)
+    if abs_raw < 7:    w_lin, w_pw = 0.75, 0.25
+    elif abs_raw < 14: w_lin, w_pw = 0.50, 0.50
+    else:              w_lin, w_pw = 0.25, 0.75
+    if vegas_spread_pw is None: w_lin, w_pw = 1.0, 0.0
+    vegas_spread_blend = w_lin*vegas_spread + w_pw*(vegas_spread_pw if vegas_spread_pw is not None else vegas_spread)
+    p_home_blend = prob_from_vegas_spread(vegas_spread_blend)
+    ml_home_blend = american_moneyline(p_home_blend); ml_away_blend = american_moneyline(1.0 - p_home_blend)
+
+    # OFFICIAL selection
+    if   OFFICIAL_SPREAD_MODE == "raw":      off_spread = vegas_spread_raw
+    elif OFFICIAL_SPREAD_MODE == "linear":   off_spread = vegas_spread
+    elif OFFICIAL_SPREAD_MODE == "quad" and vegas_spread_quad is not None:
+        off_spread = vegas_spread_quad
+    elif OFFICIAL_SPREAD_MODE == "piecewise" and vegas_spread_pw is not None:
+        off_spread = vegas_spread_pw
+    elif OFFICIAL_SPREAD_MODE == "blended":  off_spread = vegas_spread_blend
+    else:                                    off_spread = vegas_spread
+
+    off_p_home = prob_from_vegas_spread(off_spread)
+    off_ml_home = american_moneyline(off_p_home); off_ml_away = american_moneyline(1.0 - off_p_home)
+
+    # Also return per-equation pre-HFA spreads for transparency
+    unit_delta, unit_feats = unit_equation_delta(home, away)
+    pred_delta, pred_feats = pred_equation_delta(home, away)
+    power_delta, power_feats= power_equation_delta(home, away)
+    comp_delta, comp_feats = comp_equation_delta(home, away)
+
+    return {
+        "Unit":  {"delta": unit_delta,  "spread_pos": delta_to_spread_points(unit_delta),  "feats": unit_feats},
+        "Pred":  {"delta": pred_delta,  "spread_pos": delta_to_spread_points(pred_delta),  "feats": pred_feats},
+        "Power": {"delta": power_delta, "spread_pos": delta_to_spread_points(power_delta), "feats": power_feats},
+        "Comp":  {"delta": comp_delta,  "spread_pos": delta_to_spread_points(comp_delta),  "feats": comp_feats},
+        "Final": {
+            "vegas_spread_raw": vegas_spread_raw,
+            "p_home_raw": p_home_raw,
+            "ml_home_raw": ml_home_raw,
+            "ml_away_raw": ml_away_raw,
+
+            "vegas_spread": vegas_spread,
+            "p_home": p_home,
+            "ml_home": american_moneyline(p_home),
+            "ml_away": american_moneyline(1.0 - p_home),
+
+            "vegas_spread_quad": vegas_spread_quad,
+            "p_home_quad": p_home_quad,
+            "ml_home_quad": ml_home_quad,
+            "ml_away_quad": ml_away_quad,
+
+            "vegas_spread_pw": vegas_spread_pw,
+            "p_home_pw": p_home_pw,
+            "ml_home_pw": ml_home_pw,
+            "ml_away_pw": ml_away_pw,
+
+            "vegas_spread_blend": vegas_spread_blend,
+            "p_home_blend": p_home_blend,
+            "ml_home_blend": ml_home_blend,
+            "ml_away_blend": ml_away_blend,
+
+            "official_spread": off_spread,
+            "official_p_home": off_p_home,
+            "official_ml_home": off_ml_home,
+            "official_ml_away": off_ml_away,
+
+            "tau": tau,
+            "abs_power_gap": abs_power_gap,
+            "combined_pre": combined_pre,
+            "combined_post": combined_post,
+            "hfa_pct": hfa_pct,
+            "mode": OFFICIAL_SPREAD_MODE,
+        }
+    }
+
+# ========= Pretty print =========
+def print_matchup(home: str, away: str, neutral: bool, out: dict):
+    print("\n================ MATCHUP =================")
+    print(f"Away: {away}  @  Home: {home}{' (NEUTRAL)' if neutral else ''}")
+    print("-----------------------------------------")
+    for key in ("Unit","Pred","Power","Comp"):
+        blk = out[key]
+        print(f"{key} Equation:")
+        print(f"  raw delta: {blk['delta']:+.4f}")
+        print(f"  spread (pos=home stronger): {blk['spread_pos']:+.2f}")
+        feats = blk.get("feats", {})
+        if feats:
+            print("  features (value | weight):")
+            for k, v in feats.items():
+                if k.startswith("w_"): continue
+                w = feats.get(f"w_{k}", 0.0)
+                print(f"    {k:>16}: {v:+.4f} | w={w:+.3f}")
+        print()
+    F = out["Final"]
+    print("Final (Vegas-style spread; negative = home favored):")
+    print(f"  Calibrated coeffs: unit={COEF_UNIT:.3f}, pred={COEF_PRED:.3f}, power={COEF_POWER:.3f}, comp={COEF_COMP:.3f}, bias={COEF_BIAS:+.3f}")
+    if F["hfa_pct"] != 0.0:
+        print(f"  HFA SCALER: {HFA_SCALER:.2f}  |  HFA applied: {100*F['hfa_pct']:.2f}%")
+    else:
+        print(f"  HFA SCALER: {HFA_SCALER:.2f}  |  HFA applied: 0.00% (neutral)")
+    print(f"  OLD RAW (reference)       : {F['vegas_spread_raw']:+.2f} | p_home={100*F['p_home_raw']:.1f}% | ML={F['ml_home_raw']} (away ML {F['ml_away_raw']})")
+    print(f"  CAL (linear components)   : {F['vegas_spread']:+.2f} | p_home={100*F['p_home']:.1f}% | ML={F['ml_home']}")
+    if F.get('vegas_spread_pw') is not None:
+        print(f"  CAL (piecewise RAW→Vegas) : {F['vegas_spread_pw']:+.2f} | p_home={100*prob_from_vegas_spread(F['vegas_spread_pw']):.1f}% | ML={F['ml_home_pw']}")
+    if F.get('vegas_spread_quad') is not None:
+        print(f"  CAL (quadratic RAW→Vegas) : {F['vegas_spread_quad']:+.2f} | p_home={100*prob_from_vegas_spread(F['vegas_spread_quad']):.1f}% | ML={F['ml_home_quad']}")
+    print(f"  BLENDED (lin vs piecewise): {F['vegas_spread_blend']:+.2f} | p_home={100*F['p_home_blend']:.1f}% | ML={F['ml_home_blend']}")
+    print(f"\n>>> OFFICIAL [{F['mode']}]: spread={F['official_spread']:+.2f} | p_home={100*F['official_p_home']:.1f}% | ML={F['official_ml_home']}")
+    print("=========================================\n")
+
+# ========= Profile batch runner + CSV export =========
+def _expected_profile_cols() -> list:
+    return [
+        "home","away","neutral","profile","mode",
+        "official_spread","official_p_home","official_ml_home",
+        "raw_spread","raw_p_home","raw_ml_home",
+        "linear_spread","linear_p_home","linear_ml_home",
+        "piecewise_spread","piecewise_p_home","piecewise_ml_home",
+        "blended_spread","blended_p_home","blended_ml_home",
+    ]
+
+def _migrate_csv_to_expected_schema(csv_path: str, expected_cols: list) -> None:
+    try:
+        existing = pd.read_csv(csv_path)
+    except Exception:
+        return
+    if list(existing.columns) == expected_cols:
+        return
+    for c in expected_cols:
+        if c not in existing.columns:
+            existing[c] = pd.NA
+    existing = existing[expected_cols]
+    existing.to_csv(csv_path, index=False)
+
+def run_profiles_for_matchup(home: str, away: str, neutral: bool, csv_path: str = "profile_runs.csv"):
+    rows = []
+    print("\n==== PROFILE COMPARISON ====")
+    print(f"Mode = {OFFICIAL_SPREAD_MODE}  |  {away} @ {home}{' (NEUTRAL)' if neutral else ''}")
+    print("-" * 110)
+    print(f"{'Profile':<12} {'OfficialSpread':>15} {'Home%':>8} {'ML(H)':>8} "
+          f"{'RAW':>8} {'RAW%':>7} {'LIN':>8} {'LIN%':>7} {'PW':>8} {'PW%':>7} {'BLD':>8} {'BLD%':>7}")
+
+    for name in PROFILES.keys():
+        with using_profile(name):
+            out = predict_game(home, away, neutral)
+            F = out["Final"]
+            off_spread = F["official_spread"]; off_p = F["official_p_home"]; off_ml = F["official_ml_home"]
+            raw_sp, raw_p = F.get("vegas_spread_raw"), F.get("p_home_raw")
+            lin_sp, lin_p = F.get("vegas_spread"),     F.get("p_home")
+            pw_sp,  pw_p  = F.get("vegas_spread_pw"),  F.get("p_home_pw")
+            bld_sp, bld_p = F.get("vegas_spread_blend"), F.get("p_home_blend")
+
+            def f_sp(v): return f"{v:+8.2f}" if v is not None else "     N/A"
+            def f_pc(v): return f"{(100*v):6.1f}%" if v is not None else "   N/A%"
+
+            print(f"{name:<12} {off_spread:>+15.2f} {100*off_p:>7.1f}% {off_ml:>8} "
+                  f"{f_sp(raw_sp)} {f_pc(raw_p)} {f_sp(lin_sp)} {f_pc(lin_p)} "
+                  f"{f_sp(pw_sp)} {f_pc(pw_p)} {f_sp(bld_sp)} {f_pc(bld_p)}")
+
+            rows.append({
+                "home": home, "away": away, "neutral": neutral,
+                "profile": name, "mode": OFFICIAL_SPREAD_MODE,
+                "official_spread": float(off_spread),
+                "official_p_home": float(off_p),
+                "official_ml_home": int(off_ml),
+                "raw_spread": float(raw_sp) if raw_sp is not None else None,
+                "raw_p_home": float(raw_p) if raw_p is not None else None,
+                "raw_ml_home": int(american_moneyline(raw_p)) if raw_p is not None else None,
+                "linear_spread": float(lin_sp) if lin_sp is not None else None,
+                "linear_p_home": float(lin_p) if lin_p is not None else None,
+                "linear_ml_home": int(american_moneyline(lin_p)) if lin_p is not None else None,
+                "piecewise_spread": float(pw_sp) if pw_sp is not None else None,
+                "piecewise_p_home": float(pw_p) if pw_p is not None else None,
+                "piecewise_ml_home": int(american_moneyline(pw_p)) if pw_p is not None else None,
+                "blended_spread": float(bld_sp) if bld_sp is not None else None,
+                "blended_p_home": float(bld_p) if bld_p is not None else None,
+                "blended_ml_home": int(american_moneyline(bld_p)) if bld_p is not None else None,
+            })
+
+    print("-" * 110)
+    df_new = pd.DataFrame(rows)
+    expected = _expected_profile_cols()
+    df_new = df_new.reindex(columns=expected)
+    if os.path.exists(csv_path):
+        _migrate_csv_to_expected_schema(csv_path, expected)
+    header_needed = not os.path.exists(csv_path)
+    df_new.to_csv(csv_path, mode="a", header=header_needed, index=False)
+    print(f"Saved profile comparison rows to {csv_path}\n")
+
+# ========= CLI =========
+if __name__ == "__main__":
+    print("CFB Matchup Predictor — FOUR components (Unit/Pred/Power/Comp)\n")
+    print(f"Loaded {len(DATA)} teams from {CSV_PATH}. Example teams: {', '.join(list(DATA.index)[:6])} ...\n")
+    while True:
+        try:
+            neutral_in = input("Neutral site? (y/n, or 'q' to quit): ").strip().lower()
+            if neutral_in in {"q","quit","exit"}: break
+            neutral = neutral_in in {"y","yes","1","true","t"}
+
+            if neutral:
+                t1 = input("Team 1: ").strip()
+                t2 = input("Team 2: ").strip()
+                home_name, away_name = t1, t2
+            else:
+                away_name = input("Away team: ").strip()
+                home_name = input("Home team: ").strip()
+
+            h_key = soft_lookup(home_name); a_key = soft_lookup(away_name)
+            if not h_key: print(f"  Error: Home team '{home_name}' not found.\n"); continue
+            if not a_key: print(f"  Error: Away team '{away_name}' not found.\n"); continue
+            if h_key == a_key: print("  Error: Teams must be different.\n"); continue
+
+            out = predict_game(h_key, a_key, neutral)
+            print_matchup(h_key, a_key, neutral, out)
+
+            run_prof = input("Compare ALL profiles for this matchup? (y/n): ").strip().lower()
+            if run_prof in {"y","yes"}:
+                run_profiles_for_matchup(h_key, a_key, neutral)
+        except KeyboardInterrupt:
+            print("\nBye!")
+            break
+        except Exception as e:
+            print(f"Error: {e}\n")
+            continue
